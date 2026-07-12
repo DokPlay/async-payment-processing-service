@@ -1,0 +1,214 @@
+name: payment-service
+
+x-app-environment: &app-environment
+  APP_ENV: ${APP_ENV:-local}
+  POSTGRES_USER: ${POSTGRES_USER:-payments}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: 5432
+  POSTGRES_DB: ${POSTGRES_DB:-payments}
+  RABBITMQ_USER: ${RABBITMQ_USER:-payments}
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: 5672
+  RABBITMQ_VHOST: /
+  ALLOW_INSECURE_WEBHOOKS: ${ALLOW_INSECURE_WEBHOOKS:-false}
+  MAX_ATTEMPTS: ${MAX_ATTEMPTS:-3}
+  OUTBOX_POLL_SECONDS: ${OUTBOX_POLL_SECONDS:-1}
+  OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-50}
+  OUTBOX_RETENTION_HOURS: ${OUTBOX_RETENTION_HOURS:-168}
+  OUTBOX_CLEANUP_INTERVAL_SECONDS: ${OUTBOX_CLEANUP_INTERVAL_SECONDS:-3600}
+  OUTBOX_CLEANUP_BATCH_SIZE: ${OUTBOX_CLEANUP_BATCH_SIZE:-1000}
+  MAX_REQUEST_BODY_BYTES: ${MAX_REQUEST_BODY_BYTES:-65536}
+  WEBHOOK_CONNECT_TIMEOUT_SECONDS: ${WEBHOOK_CONNECT_TIMEOUT_SECONDS:-2}
+  WEBHOOK_READ_TIMEOUT_SECONDS: ${WEBHOOK_READ_TIMEOUT_SECONDS:-5}
+  WEBHOOK_TOTAL_TIMEOUT_SECONDS: ${WEBHOOK_TOTAL_TIMEOUT_SECONDS:-10}
+  OTEL_TRACING_ENABLED: ${OTEL_TRACING_ENABLED:-true}
+  OTEL_TRACE_SAMPLE_RATIO: ${OTEL_TRACE_SAMPLE_RATIO:-1.0}
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
+  OTEL_EXPORT_TIMEOUT_SECONDS: ${OTEL_EXPORT_TIMEOUT_SECONDS:-3}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+x-app-service: &app-service
+  image: payment-service:${IMAGE_TAG:-local}
+  build:
+    context: .
+    dockerfile: Dockerfile
+    pull: true
+  environment: *app-environment
+  init: true
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp:size=16m,mode=1777
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  stop_grace_period: 30s
+
+services:
+  postgres:
+    image: postgres:17.5-alpine
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/opt/payment/postgres-entrypoint.sh"]
+    command: ["postgres"]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-payments}
+      POSTGRES_USER: ${POSTGRES_USER:-payments}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/entrypoint.sh:/opt/payment/postgres-entrypoint.sh:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "test -f /tmp/payment-postgres-ready && pg_isready -q -U $${POSTGRES_USER} -d $${POSTGRES_DB}",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    stop_grace_period: 30s
+
+  rabbitmq:
+    image: rabbitmq:4.3.2-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_USER: ${RABBITMQ_USER:-payments}
+      RABBITMQ_PASSWORD_FILE: /run/secrets/rabbitmq_password
+      RETRY_BASE_SECONDS: ${RETRY_BASE_SECONDS:-2}
+      RABBITMQ_DELIVERY_LIMIT: ${RABBITMQ_DELIVERY_LIMIT:-20}
+      RABBITMQ_QUEUE_MAX_LENGTH_BYTES: ${RABBITMQ_QUEUE_MAX_LENGTH_BYTES:-134217728}
+      RABBITMQ_DLQ_MAX_LENGTH_BYTES: ${RABBITMQ_DLQ_MAX_LENGTH_BYTES:-536870912}
+    entrypoint: ["/bin/sh", "/opt/payment/rabbitmq-entrypoint.sh"]
+    secrets:
+      - rabbitmq_password
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./rabbitmq/entrypoint.sh:/opt/payment/rabbitmq-entrypoint.sh:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "rabbitmq-diagnostics -q ping && test -f /tmp/payment-policies-ready",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    stop_grace_period: 30s
+
+  api:
+    <<: *app-service
+    command: ["api"]
+    environment:
+      <<: *app-environment
+      SERVICE_ROLE: api
+    secrets:
+      - api_key
+      - postgres_password
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "/app/scripts/healthcheck_api.py"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+
+  consumer:
+    <<: *app-service
+    command: ["consumer"]
+    environment:
+      <<: *app-environment
+      SERVICE_ROLE: consumer
+    secrets:
+      - webhook_secret
+      - postgres_password
+      - rabbitmq_password
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "/app/scripts/healthcheck_worker.py"]
+      interval: 15s
+      timeout: 8s
+      retries: 5
+      start_period: 20s
+
+  rabbitmq-ui:
+    image: alpine/socat:1.8.0.3
+    profiles: ["tools"]
+    command:
+      - tcp-listen:8080,fork,reuseaddr
+      - tcp-connect:rabbitmq:15672
+    ports:
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_PORT:-15672}:8080"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  demo-webhook:
+    image: payment-service:${IMAGE_TAG:-local}
+    profiles: ["demo"]
+    command: ["python", "/app/scripts/demo_webhook_receiver.py"]
+    environment:
+      DEMO_WEBHOOK_PORT: 9000
+      DEMO_WEBHOOK_SECRET_FILE: /run/secrets/webhook_secret
+    secrets:
+      - webhook_secret
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=4m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:${DEMO_WEBHOOK_PORT:-9000}:9000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  postgres_data:
+  rabbitmq_data:
+
+secrets:
+  api_key:
+    file: ./.secrets/api_key
+  webhook_secret:
+    file: ./.secrets/webhook_secret
+  postgres_password:
+    file: ./.secrets/postgres_password
+  rabbitmq_password:
+    file: ./.secrets/rabbitmq_password

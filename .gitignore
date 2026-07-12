@@ -1,0 +1,32 @@
+# The tracked .env and .secrets contain intentionally public local-demo values.
+# Keep only private override files out of Git.
+.env.*
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.python-version
+
+# Tests and tools
+.coverage
+coverage.xml
+htmlcov/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Build artifacts
+build/
+dist/
+
+# IDE and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local document extraction/rendering workspace
+tmp/

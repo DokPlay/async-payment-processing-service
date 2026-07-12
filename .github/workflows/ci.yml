@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.7"
+          enable-cache: true
+      - name: Install locked dependencies
+        run: uv sync --frozen --all-groups --python 3.12
+      - name: Lint
+        run: uv run ruff check .
+      - name: Formatting
+        run: uv run ruff format --check .
+      - name: Types
+        run: uv run mypy src
+      - name: Unit tests
+        run: uv run pytest -m "not integration" --cov --cov-report=term-missing
+      - name: Validate Compose model
+        run: |
+          sh scripts/materialize-secrets.sh
+          docker compose config --quiet
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.7"
+          enable-cache: true
+      - name: Install locked dependencies
+        run: uv sync --frozen --all-groups --python 3.12
+      - name: Start the real stack
+        run: |
+          sh scripts/materialize-secrets.sh
+          docker compose up --build --wait
+      - name: Check migration drift against PostgreSQL
+        run: docker compose exec -T api alembic check
+      - name: Integration tests
+        run: uv run pytest -m integration
+      - name: Compose diagnostics
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Stop stack
+        if: always()
+        run: docker compose down --volumes --remove-orphans

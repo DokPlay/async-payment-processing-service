@@ -1,0 +1,94 @@
+[project]
+name = "payment-service"
+version = "0.1.0"
+description = "Production-minded asynchronous payment processing MVP"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "alembic==1.18.5",
+    "asyncpg==0.31.0",
+    "fastapi==0.139.0",
+    "faststream[otel,rabbit]==0.7.1",
+    "httpx==0.28.1",
+    "opentelemetry-exporter-otlp-proto-http==1.43.0",
+    "opentelemetry-instrumentation-fastapi==0.64b0",
+    "opentelemetry-instrumentation-sqlalchemy==0.64b0",
+    "pydantic==2.13.4",
+    "pydantic-settings==2.14.2",
+    "sqlalchemy[asyncio]==2.0.51",
+    "uvicorn[standard]==0.51.0",
+]
+
+[dependency-groups]
+dev = [
+    "mypy==2.2.0",
+    "pytest==9.1.1",
+    "pytest-asyncio==1.4.0",
+    "pytest-cov==7.1.0",
+    "ruff==0.15.21",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+addopts = "--strict-config --strict-markers"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src", "."]
+testpaths = ["tests"]
+markers = [
+    "integration: tests against a running Docker Compose stack",
+    "chaos: tests that deliberately interrupt an infrastructure dependency",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["payment_service"]
+omit = [
+    "*/payment_service/api/dependencies.py",
+    "*/payment_service/api/main.py",
+    "*/payment_service/core/container.py",
+    "*/payment_service/db/base.py",
+    "*/payment_service/db/models/*",
+    "*/payment_service/db/session.py",
+    "*/payment_service/worker.py",
+]
+
+[tool.coverage.report]
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "if __name__ == .__main__.:",
+    "raise NotImplementedError",
+]
+fail_under = 80
+show_missing = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC", "S", "SIM", "RUF"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S105", "S106"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+mypy_path = "src"
+exclude = ["tmp", "alembic/versions"]
+warn_unreachable = true
+
+[[tool.mypy.overrides]]
+module = ["aio_pika.*", "faststream.*"]
+ignore_missing_imports = true
