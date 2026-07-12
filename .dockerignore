@@ -10,6 +10,8 @@ __pycache__
 .mypy_cache
 .pytest_cache
 .ruff_cache
+# IMPORTANT: .env and .secrets ARE tracked by Git and are included in the public demo clone.
+# They are excluded only from the Docker build context because Compose mounts the files at runtime.
 .env
 .env.*
 .secrets
