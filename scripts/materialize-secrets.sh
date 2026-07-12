@@ -20,7 +20,11 @@ write_secret() {
         exit 1
     fi
     printf '%s\n' "$value" > "$target_dir/$target"
-    chmod 600 "$target_dir/$target" 2>/dev/null || true
+    # These repository values are intentionally public demo credentials. Local
+    # Compose bind-mounts preserve host permissions, so non-root app UID 10001
+    # must be able to read them. Production deployments must use a secret
+    # manager instead of this materializer.
+    chmod 644 "$target_dir/$target" 2>/dev/null || true
 }
 
 write_secret API_KEY api_key
