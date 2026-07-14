@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from payment_service.db.models import Outbox
+from payment_service.db.models import Outbox, OutboxCapacity, Payment
+from payment_service.domain.enums import PaymentStatus, WebhookStatus
 from payment_service.messaging.retry import (
     outbox_backoff_seconds,
     require_confirmation,
@@ -101,10 +102,10 @@ class OutboxRelay:
             result = await session.scalars(statement)
             rows = list(result.all())
             for event in rows:
-                await self._publish_or_reschedule(event)
+                await self._publish_or_reschedule(session, event)
         return len(rows)
 
-    async def _publish_or_reschedule(self, event: Outbox) -> None:
+    async def _publish_or_reschedule(self, session: AsyncSession, event: Outbox) -> None:
         headers: dict[str, Any] = dict(event.headers or {})
         headers.setdefault("x-attempt", 1)
         headers.setdefault("x-original-event-id", str(event.id))
@@ -147,27 +148,40 @@ class OutboxRelay:
                 },
             )
         else:
+            capacity = await session.scalar(
+                select(OutboxCapacity).where(OutboxCapacity.id == 1).with_for_update()
+            )
+            if capacity is None:
+                raise RuntimeError("outbox capacity singleton is missing")
+            if capacity.pending_rows < 1 or capacity.pending_bytes < event.reserved_bytes:
+                raise RuntimeError("outbox capacity counter is inconsistent")
+            capacity.pending_rows -= 1
+            capacity.pending_bytes -= event.reserved_bytes
             event.published_at = self._clock()
             event.last_error = None
 
     async def cleanup_published(self) -> int:
-        """Delete one locked batch of expired, already-published events.
+        """Delete one locked batch of expired, fully-consumed events.
 
-        Pending events are excluded both while selecting candidates and while
-        deleting them. `SKIP LOCKED` lets multiple relay instances perform the
-        same maintenance safely without waiting on each other or on a row that
-        is still being marked published.
+        The outbox row is the consumer's durable provenance and retry-lineage
+        record, so age alone is insufficient. It remains available until both
+        payment processing and webhook delivery are terminal. `SKIP LOCKED`
+        lets multiple relay instances perform maintenance without waiting on a
+        row that is still being marked published.
         """
 
         cutoff = self._clock() - self._retention
         candidates = (
             select(Outbox.id)
+            .join(Payment, Payment.id == Outbox.aggregate_id)
             .where(
                 Outbox.published_at.is_not(None),
                 Outbox.published_at < cutoff,
+                Payment.status.in_((PaymentStatus.SUCCEEDED, PaymentStatus.FAILED)),
+                Payment.webhook_status.in_((WebhookStatus.DELIVERED, WebhookStatus.EXHAUSTED)),
             )
             .order_by(Outbox.published_at, Outbox.id)
-            .with_for_update(skip_locked=True)
+            .with_for_update(skip_locked=True, of=Outbox)
             .limit(self._cleanup_batch_size)
         )
 
@@ -194,13 +208,35 @@ class OutboxRelay:
 
         loop = asyncio.get_running_loop()
         next_cleanup_at = loop.time()
+        consecutive_iteration_failures = 0
         while not self._stop_event.is_set():
             selected = 0
             deleted = 0
             try:
                 selected = await self.run_once()
-            except Exception:
-                logger.exception("outbox relay iteration failed")
+            except Exception as exc:
+                consecutive_iteration_failures += 1
+                retry_in_seconds = outbox_backoff_seconds(
+                    consecutive_iteration_failures,
+                    base_seconds=self._error_backoff_base_seconds,
+                    cap_seconds=self._error_backoff_cap_seconds,
+                )
+                log_context = {
+                    "failure_type": type(exc).__name__,
+                    "consecutive_failures": consecutive_iteration_failures,
+                    "retry_in_seconds": retry_in_seconds,
+                }
+                if consecutive_iteration_failures == 1:
+                    logger.exception("outbox relay iteration failed", extra=log_context)
+                else:
+                    logger.warning(
+                        "outbox relay still unavailable; retry delayed",
+                        extra=log_context,
+                    )
+                await self._wait_for_stop(retry_in_seconds)
+                continue
+            else:
+                consecutive_iteration_failures = 0
 
             if loop.time() >= next_cleanup_at:
                 try:
@@ -229,8 +265,11 @@ class OutboxRelay:
                 self._poll_seconds,
                 max(0.0, next_cleanup_at - loop.time()),
             )
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(
-                    self._stop_event.wait(),
-                    timeout=wait_seconds,
-                )
+            await self._wait_for_stop(wait_seconds)
+
+    async def _wait_for_stop(self, timeout_seconds: float) -> None:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(
+                self._stop_event.wait(),
+                timeout=timeout_seconds,
+            )

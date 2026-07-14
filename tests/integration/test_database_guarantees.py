@@ -119,7 +119,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from payment_service.core.config import get_settings
-from payment_service.db.models import Outbox, Payment
+from payment_service.db.models import Outbox, OutboxCapacity, Payment
 from payment_service.domain.enums import Currency, PaymentStatus, WebhookStatus
 from payment_service.services.outbox_relay import OutboxRelay
 
@@ -182,8 +182,15 @@ async def main() -> None:
                         created_at=now,
                         attempts=0,
                         next_attempt_at=now,
+                        reserved_bytes=1,
                     )
                 )
+            capacity = await session.scalar(
+                select(OutboxCapacity).where(OutboxCapacity.id == 1).with_for_update()
+            )
+            assert capacity is not None
+            capacity.pending_rows += len(outbox_ids)
+            capacity.pending_bytes += len(outbox_ids)
 
         publisher = BarrierPublisher()
         relay_one = OutboxRelay(
@@ -217,6 +224,20 @@ async def main() -> None:
         async with sessions() as session, session.begin():
             await session.execute(delete(Outbox).where(Outbox.id.in_(outbox_ids)))
             await session.execute(delete(Payment).where(Payment.id.in_(payment_ids)))
+            pending_rows, pending_bytes = (
+                await session.execute(
+                    select(
+                        func.count(),
+                        func.coalesce(func.sum(Outbox.reserved_bytes), 0),
+                    ).where(Outbox.published_at.is_(None))
+                )
+            ).one()
+            capacity = await session.scalar(
+                select(OutboxCapacity).where(OutboxCapacity.id == 1).with_for_update()
+            )
+            assert capacity is not None
+            capacity.pending_rows = int(pending_rows)
+            capacity.pending_bytes = int(pending_bytes)
         await engine.dispose()
 
 
@@ -250,29 +271,45 @@ async def main() -> None:
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     now = datetime.now(UTC)
     marker = f"retention-{uuid4()}"
-    payment_ids = [uuid4() for _ in range(4)]
-    outbox_ids = [uuid4() for _ in range(4)]
+    payment_ids = [uuid4() for _ in range(6)]
+    outbox_ids = [uuid4() for _ in range(6)]
     old_ids = outbox_ids[:2]
     fresh_id = outbox_ids[2]
     pending_id = outbox_ids[3]
+    pending_payment_id = outbox_ids[4]
+    pending_webhook_id = outbox_ids[5]
 
     try:
         async with sessions() as session, session.begin():
-            for payment_id in payment_ids:
+            for index, payment_id in enumerate(payment_ids):
+                payment_status = (
+                    PaymentStatus.PENDING if index == 4 else PaymentStatus.SUCCEEDED
+                )
+                webhook_status = (
+                    WebhookStatus.PENDING
+                    if index in {4, 5}
+                    else WebhookStatus.EXHAUSTED
+                    if index == 1
+                    else WebhookStatus.DELIVERED
+                )
                 session.add(
                     Payment(
                         id=payment_id,
                         amount=Decimal("1.00"),
                         currency=Currency.RUB,
-                        status=PaymentStatus.SUCCEEDED,
+                        status=payment_status,
                         idempotency_key=f"{marker}-{payment_id}",
                         request_fingerprint="0" * 64,
                         webhook_url="https://example.com/webhook",
                         webhook_event_id=uuid4(),
-                        webhook_status=WebhookStatus.DELIVERED,
-                        webhook_attempts=1,
-                        webhook_delivered_at=now,
-                        processed_at=now,
+                        webhook_status=webhook_status,
+                        webhook_attempts=0 if webhook_status == WebhookStatus.PENDING else 1,
+                        webhook_delivered_at=(
+                            now if webhook_status == WebhookStatus.DELIVERED else None
+                        ),
+                        processed_at=(
+                            None if payment_status == PaymentStatus.PENDING else now
+                        ),
                         created_at=now - timedelta(days=10),
                         updated_at=now,
                     )
@@ -284,6 +321,8 @@ async def main() -> None:
                 now - timedelta(days=9),
                 now - timedelta(hours=1),
                 None,
+                now - timedelta(days=8),
+                now - timedelta(days=8),
             ]
             for payment_id, outbox_id, published_at in zip(
                 payment_ids,
@@ -325,9 +364,15 @@ async def main() -> None:
             pending_remaining = await session.scalar(
                 select(func.count()).select_from(Outbox).where(Outbox.id == pending_id)
             )
+            unfinished_remaining = await session.scalar(
+                select(func.count())
+                .select_from(Outbox)
+                .where(Outbox.id.in_((pending_payment_id, pending_webhook_id)))
+            )
         assert old_remaining == 1, old_remaining
         assert fresh_remaining == 1, fresh_remaining
         assert pending_remaining == 1, pending_remaining
+        assert unfinished_remaining == 2, unfinished_remaining
 
         assert await relay.cleanup_published() == 1
         assert await relay.cleanup_published() == 0
@@ -335,7 +380,12 @@ async def main() -> None:
             retained_ids = set(
                 await session.scalars(select(Outbox.id).where(Outbox.id.in_(outbox_ids)))
             )
-        assert retained_ids == {fresh_id, pending_id}, retained_ids
+        assert retained_ids == {
+            fresh_id,
+            pending_id,
+            pending_payment_id,
+            pending_webhook_id,
+        }, retained_ids
     finally:
         async with sessions() as session, session.begin():
             await session.execute(delete(Outbox).where(Outbox.id.in_(outbox_ids)))
@@ -347,12 +397,16 @@ asyncio.run(main())
 """
 
 
-def run_python_probe(probe: str, *, timeout_seconds: float = 30) -> str:
+def run_owner_python_probe(probe: str, *, timeout_seconds: float = 30) -> str:
+    """Run database-maintenance probes in an ephemeral owner container."""
+
     return compose(
-        "exec",
-        "-T",
-        "api",
+        "run",
+        "--rm",
+        "--no-deps",
+        "--entrypoint",
         "python",
+        "migration",
         "-",
         stdin=probe,
         timeout_seconds=timeout_seconds,
@@ -360,14 +414,14 @@ def run_python_probe(probe: str, *, timeout_seconds: float = 30) -> str:
 
 
 def test_payment_and_outbox_rollback_as_one_database_transaction() -> None:
-    run_python_probe(ATOMIC_ROLLBACK_PROBE)
+    run_owner_python_probe(ATOMIC_ROLLBACK_PROBE)
 
 
 @pytest.mark.chaos
 def test_two_concurrent_relays_publish_each_locked_outbox_row_once() -> None:
     compose("stop", "consumer", timeout_seconds=45)
     try:
-        run_python_probe(CONCURRENT_RELAY_PROBE)
+        run_owner_python_probe(CONCURRENT_RELAY_PROBE)
     finally:
         compose(
             "up",
@@ -380,4 +434,4 @@ def test_two_concurrent_relays_publish_each_locked_outbox_row_once() -> None:
 
 
 def test_published_outbox_retention_is_bounded_and_preserves_pending() -> None:
-    run_python_probe(OUTBOX_RETENTION_PROBE)
+    run_owner_python_probe(OUTBOX_RETENTION_PROBE)

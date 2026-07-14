@@ -513,3 +513,43 @@ async def test_rabbitmq_outage_keeps_post_available_and_outbox_recovers(
         )
         == "true"
     )
+
+
+@pytest.mark.chaos
+async def test_postgres_outage_returns_stable_503_and_recovers(
+    integration_client: httpx.AsyncClient,
+    webhook_recorder: Any,
+) -> None:
+    compose("stop", "postgres", timeout_seconds=60)
+    try:
+        live = await integration_client.get("/health/live")
+        ready = await integration_client.get("/health/ready")
+        unavailable_get = await integration_client.get(f"/api/v1/payments/{uuid.uuid4()}")
+        unavailable_post = await integration_client.post(
+            "/api/v1/payments",
+            headers={"Idempotency-Key": f"database-outage-{uuid.uuid4()}"},
+            json=payment_payload(webhook_recorder.url("webhooks/database-outage")),
+        )
+
+        assert live.status_code == 200
+        for response in (ready, unavailable_get, unavailable_post):
+            assert response.status_code == 503, response.text
+            assert response.json()["error"]["code"] == "service_unavailable"
+            assert response.headers["x-request-id"] == response.json()["error"]["request_id"]
+    finally:
+        compose(
+            "up",
+            "-d",
+            "--no-build",
+            "--wait",
+            "postgres",
+            timeout_seconds=120,
+        )
+
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        recovered = await integration_client.get("/health/ready")
+        if recovered.status_code == 200:
+            break
+        await asyncio.sleep(0.5)
+    assert recovered.status_code == 200, recovered.text

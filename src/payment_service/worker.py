@@ -46,6 +46,8 @@ def _secret_value(secret: Any) -> str:
 def create_worker(settings: Settings) -> WorkerRuntime:
     """Wire one worker process without opening network connections yet."""
 
+    if settings.service_role not in {"all", "consumer"}:
+        raise RuntimeError("consumer runtime requires SERVICE_ROLE=consumer or SERVICE_ROLE=all")
     tracing = configure_tracing(settings)
     broker = build_broker(
         str(settings.rabbitmq_url),

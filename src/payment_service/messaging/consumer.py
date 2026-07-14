@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from hashlib import blake2b
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from uuid import UUID
 
 from faststream import AckPolicy
 from faststream.rabbit import RabbitMessage
 from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from payment_service.db.models import Payment
+from payment_service.db.models import Outbox, Payment
 from payment_service.domain.enums import PaymentStatus, WebhookStatus
 from payment_service.messaging.retry import (
     DEFAULT_MAX_ATTEMPTS,
@@ -58,6 +60,7 @@ class PaymentCreatedEvent(BaseModel):
 class IncomingPaymentMessage(Protocol):
     headers: dict[str, Any]
     message_id: str
+    correlation_id: str
 
     async def ack(self, multiple: bool = False) -> None: ...
 
@@ -68,6 +71,14 @@ class IncomingPaymentMessage(Protocol):
 
 class PaymentMissingError(LookupError):
     pass
+
+
+class InvalidEventProvenance(ValueError):
+    pass
+
+
+class RetryLineageError(ValueError):
+    """Raised when a delivery is not the generation authorized by the outbox."""
 
 
 def _value(value: Any) -> str:
@@ -105,7 +116,7 @@ class PaymentConsumer:
         payload: Any,
         message: IncomingPaymentMessage,
     ) -> None:
-        """Handle one delivery and explicitly commit it exactly once."""
+        """Validate and serialize one event before any external side effect."""
 
         try:
             event = _event_from_payload(payload)
@@ -113,7 +124,7 @@ class PaymentConsumer:
                 message.headers,
                 max_attempts=self._max_attempts,
             )
-            self._validate_original_event_header(event, message.headers)
+            self._validate_broker_identity(event, message)
         except (ValidationError, InvalidAttemptHeader, ValueError):
             logger.warning("invalid payment event rejected to DLQ")
             record_handled_outcome(
@@ -125,9 +136,43 @@ class PaymentConsumer:
             return
 
         try:
-            payment = await self._load_payment(event.payment_id)
+            async with self._serialize_event(event):
+                await self._handle_serialized_delivery(event, attempt, message)
         except Exception as exc:
-            await self._handle_technical_failure(event, attempt, message, exc)
+            await self._nack_unverified_failure(event, attempt, message, exc)
+
+    async def _handle_serialized_delivery(
+        self,
+        event: PaymentCreatedEvent,
+        attempt: int,
+        message: IncomingPaymentMessage,
+    ) -> None:
+        """Process one delivery while its durable event lock is held."""
+
+        try:
+            payment = await self._load_authoritative_payment(event)
+        except InvalidEventProvenance:
+            logger.warning(
+                "payment event failed persisted provenance validation",
+                extra={
+                    "payment_id": str(event.payment_id),
+                    "event_id": str(event.event_id),
+                },
+            )
+            record_handled_outcome(
+                "payment.message.rejected",
+                attributes={
+                    "payment.id": str(event.payment_id),
+                    "payment.event_id": str(event.event_id),
+                    "payment.outcome": "dlq",
+                    "payment.reason": "invalid_event_provenance",
+                },
+                error_type="InvalidEventProvenance",
+            )
+            await message.reject(requeue=False)
+            return
+        except Exception as exc:
+            await self._nack_unverified_failure(event, attempt, message, exc)
             return
 
         if payment is None:
@@ -170,6 +215,25 @@ class PaymentConsumer:
             await message.reject(requeue=False)
             return
 
+        try:
+            authoritative_attempt = await self._authoritative_attempt(event)
+        except RetryLineageError:
+            await self._reject_invalid_lineage(event, attempt, message)
+            return
+        except Exception as exc:
+            await self._nack_unverified_failure(event, attempt, message, exc)
+            return
+
+        # A confirmed retry publish followed by a lost ACK can redeliver its
+        # predecessor. Re-publish the already-authorized generation without
+        # invoking the gateway or webhook again.
+        if attempt + 1 == authoritative_attempt:
+            await self._publish_retry_then_ack(event, attempt, message)
+            return
+        if attempt != authoritative_attempt:
+            await self._reject_invalid_lineage(event, attempt, message)
+            return
+
         if _value(payment.status) == PaymentStatus.PENDING.value:
             try:
                 gateway_result = await self._gateway.process(payment.id)
@@ -192,10 +256,15 @@ class PaymentConsumer:
         final_failure = delivery.permanent_failure or attempt >= self._max_attempts
         try:
             await self._persist_webhook_result(
-                payment.id,
+                event,
+                attempt,
                 delivery,
                 exhausted=final_failure,
+                advance_retry=not delivery.delivered and not final_failure,
             )
+        except RetryLineageError:
+            await self._reject_invalid_lineage(event, attempt, message)
+            return
         except Exception as exc:
             # The receiver may already have accepted this webhook. A retry uses
             # the same event ID/body so the receiver can deduplicate it.
@@ -234,20 +303,127 @@ class PaymentConsumer:
 
         await self._publish_retry_then_ack(event, attempt, message)
 
-    @staticmethod
-    def _validate_original_event_header(
+    @asynccontextmanager
+    async def _serialize_event(
+        self,
         event: PaymentCreatedEvent,
-        headers: Mapping[str, Any],
+    ) -> AsyncIterator[None]:
+        """Serialize duplicate deliveries across every consumer replica.
+
+        The lock lives in a dedicated read-only transaction. Inner state
+        transitions use their normal short transactions, so this does not hold
+        row locks across gateway or webhook I/O and cannot self-deadlock with
+        retry checkpoint updates.
+        """
+
+        digest = blake2b(
+            event.event_id.bytes,
+            digest_size=8,
+            person=b"payment-event",
+        ).digest()
+        lock_key = int.from_bytes(digest, byteorder="big", signed=True)
+        session = self._session_factory()
+        try:
+            await session.begin()
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(:lock_key)"),
+                {"lock_key": lock_key},
+            )
+        except BaseException:
+            try:
+                await session.rollback()
+            except Exception:
+                logger.exception("failed to roll back event serialization transaction")
+            try:
+                await session.close()
+            except Exception:
+                logger.exception("failed to close event serialization session")
+            raise
+
+        try:
+            yield
+        finally:
+            # Never turn an already-ACKed delivery into an ACK+NACK pair merely
+            # because a broken connection failed while releasing its xact lock.
+            try:
+                await session.rollback()
+            except Exception:
+                logger.exception("failed to release payment event serialization lock")
+            try:
+                await session.close()
+            except Exception:
+                logger.exception("failed to close event serialization session")
+
+    @staticmethod
+    def _validate_broker_identity(
+        event: PaymentCreatedEvent,
+        message: IncomingPaymentMessage,
     ) -> None:
-        original = headers.get(ORIGINAL_EVENT_HEADER)
+        if str(message.message_id) != str(event.event_id):
+            raise ValueError("message_id does not match event_id")
+        correlation_id: object = message.correlation_id
+        if isinstance(correlation_id, bytes):
+            correlation_id = correlation_id.decode("ascii")
+        if str(correlation_id) != str(event.payment_id):
+            raise ValueError("correlation_id does not match payment_id")
+        original = message.headers.get(ORIGINAL_EVENT_HEADER)
         if isinstance(original, bytes):
             original = original.decode("ascii")
-        if original is not None and str(original) != str(event.event_id):
+        if original is None:
+            raise ValueError("x-original-event-id is required")
+        if str(original) != str(event.event_id):
             raise ValueError("x-original-event-id does not match event_id")
+
+    async def _load_authoritative_payment(
+        self,
+        event: PaymentCreatedEvent,
+    ) -> Payment | None:
+        async with self._session_factory() as session, session.begin():
+            outbox_event = await session.get(
+                Outbox,
+                event.event_id,
+                with_for_update=True,
+            )
+            if outbox_event is None or outbox_event.id != event.event_id:
+                raise InvalidEventProvenance("outbox event does not exist")
+            if outbox_event.published_at is None:
+                raise InvalidEventProvenance("outbox event was not published")
+            if outbox_event.aggregate_id != event.payment_id:
+                raise InvalidEventProvenance("outbox aggregate does not match payment_id")
+            if outbox_event.event_type != event.event_type:
+                raise InvalidEventProvenance("outbox event_type does not match payload")
+            if outbox_event.schema_version != event.schema_version:
+                raise InvalidEventProvenance("outbox schema_version does not match payload")
+            try:
+                persisted_event = PaymentCreatedEvent.model_validate(outbox_event.payload)
+            except ValidationError as exc:
+                raise InvalidEventProvenance("outbox payload is invalid") from exc
+            if persisted_event != event:
+                raise InvalidEventProvenance("broker payload does not match outbox payload")
+            payment = await session.get(
+                Payment,
+                event.payment_id,
+                with_for_update=True,
+            )
+            return payment
 
     async def _load_payment(self, payment_id: UUID) -> Payment | None:
         async with self._session_factory() as session:
             return await session.get(Payment, payment_id)
+
+    async def _authoritative_attempt(self, event: PaymentCreatedEvent) -> int:
+        async with self._session_factory() as session:
+            statement = select(Outbox).where(
+                Outbox.id == event.event_id,
+                Outbox.aggregate_id == event.payment_id,
+            )
+            outbox = await session.scalar(statement)
+            if outbox is None:
+                raise RetryLineageError("event has no matching durable outbox record")
+            try:
+                return parse_attempt(outbox.headers, max_attempts=self._max_attempts)
+            except InvalidAttemptHeader as exc:
+                raise RetryLineageError("outbox retry generation is invalid") from exc
 
     async def _persist_terminal_checkpoint(
         self,
@@ -264,13 +440,17 @@ class PaymentConsumer:
 
     async def _persist_webhook_result(
         self,
-        payment_id: UUID,
+        event: PaymentCreatedEvent,
+        attempt: int,
         delivery: WebhookDeliveryResult,
         *,
         exhausted: bool,
+        advance_retry: bool,
     ) -> None:
         async with self._session_factory() as session, session.begin():
-            payment = await self._locked_payment(session, payment_id)
+            outbox = await self._locked_outbox(session, event)
+            self._require_authoritative_attempt(outbox, attempt)
+            payment = await self._locked_payment(session, event.payment_id)
             payment.webhook_attempts = (payment.webhook_attempts or 0) + 1
             payment.webhook_last_status = delivery.status_code
             payment.webhook_last_error = delivery.error[:1000] if delivery.error else None
@@ -280,6 +460,48 @@ class PaymentConsumer:
             elif exhausted:
                 payment.webhook_status = WebhookStatus.EXHAUSTED
             payment.updated_at = self._clock()
+            if advance_retry:
+                headers = dict(outbox.headers)
+                headers["x-attempt"] = attempt + 1
+                outbox.headers = headers
+
+    async def _advance_retry_generation(
+        self,
+        event: PaymentCreatedEvent,
+        attempt: int,
+    ) -> None:
+        async with self._session_factory() as session, session.begin():
+            outbox = await self._locked_outbox(session, event)
+            self._require_authoritative_attempt(outbox, attempt)
+            headers = dict(outbox.headers)
+            headers["x-attempt"] = attempt + 1
+            outbox.headers = headers
+
+    async def _locked_outbox(
+        self,
+        session: AsyncSession,
+        event: PaymentCreatedEvent,
+    ) -> Outbox:
+        statement = (
+            select(Outbox)
+            .where(
+                Outbox.id == event.event_id,
+                Outbox.aggregate_id == event.payment_id,
+            )
+            .with_for_update()
+        )
+        outbox = await session.scalar(statement)
+        if outbox is None:
+            raise RetryLineageError("event has no matching durable outbox record")
+        return outbox
+
+    def _require_authoritative_attempt(self, outbox: Outbox, attempt: int) -> None:
+        try:
+            authoritative = parse_attempt(outbox.headers, max_attempts=self._max_attempts)
+        except InvalidAttemptHeader as exc:
+            raise RetryLineageError("outbox retry generation is invalid") from exc
+        if attempt != authoritative:
+            raise RetryLineageError("delivery attempt does not match durable retry generation")
 
     @staticmethod
     async def _locked_payment(
@@ -319,7 +541,63 @@ class PaymentConsumer:
         if attempt >= self._max_attempts:
             await message.reject(requeue=False)
             return
+        try:
+            await self._advance_retry_generation(event, attempt)
+        except RetryLineageError:
+            await self._reject_invalid_lineage(event, attempt, message)
+            return
+        except Exception as advance_exc:
+            await self._nack_unverified_failure(event, attempt, message, advance_exc)
+            return
         await self._publish_retry_then_ack(event, attempt, message)
+
+    async def _reject_invalid_lineage(
+        self,
+        event: PaymentCreatedEvent,
+        attempt: int,
+        message: IncomingPaymentMessage,
+    ) -> None:
+        logger.warning(
+            "payment event retry lineage rejected to DLQ",
+            extra={"payment_id": str(event.payment_id), "attempt": attempt},
+        )
+        record_handled_outcome(
+            "payment.message.rejected",
+            attributes={
+                "payment.id": str(event.payment_id),
+                "payment.attempt": attempt,
+                "payment.outcome": "dlq",
+                "payment.reason": "invalid_retry_lineage",
+            },
+            error_type="InvalidRetryLineage",
+        )
+        await message.reject(requeue=False)
+
+    async def _nack_unverified_failure(
+        self,
+        event: PaymentCreatedEvent,
+        attempt: int,
+        message: IncomingPaymentMessage,
+        exc: Exception,
+    ) -> None:
+        logger.warning(
+            "retry lineage could not be verified; delivery requeued",
+            extra={
+                "payment_id": str(event.payment_id),
+                "attempt": attempt,
+                "error_type": type(exc).__name__,
+            },
+        )
+        record_handled_outcome(
+            "payment.processing.failure",
+            attributes={
+                "payment.id": str(event.payment_id),
+                "payment.attempt": attempt,
+                "payment.outcome": "requeue",
+            },
+            error_type=type(exc).__name__,
+        )
+        await message.nack(requeue=True)
 
     async def _publish_retry_then_ack(
         self,

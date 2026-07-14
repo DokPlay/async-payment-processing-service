@@ -1,6 +1,7 @@
 """FastAPI dependency providers."""
 
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from typing import Annotated, cast
 
 from fastapi import Depends, Request
@@ -10,7 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from payment_service.core.config import Settings
 from payment_service.core.container import ApplicationContainer
 from payment_service.core.security import verify_api_key
-from payment_service.domain.errors import InvalidWebhookURLError
+from payment_service.domain.errors import (
+    InvalidWebhookURLError,
+    ServiceUnavailableError,
+)
 from payment_service.services.payment_service import PaymentService
 from payment_service.services.webhook_sender import (
     UnsafeWebhookURLError,
@@ -42,8 +46,15 @@ async def get_session(container: ContainerDep) -> AsyncIterator[AsyncSession]:
     async with container.session_factory() as session:
         try:
             yield session
-        except Exception:
-            await session.rollback()
+        except Exception as exc:
+            # asyncpg can surface resolver/transport failures as bare OSError
+            # instances before SQLAlchemy has a chance to wrap them. Translate
+            # those failures at the database-session boundary so every API
+            # route keeps the documented stable 503 envelope.
+            with suppress(Exception):
+                await session.rollback()
+            if isinstance(exc, OSError):
+                raise ServiceUnavailableError from exc
             raise
 
 
@@ -65,7 +76,13 @@ def get_payment_service(session: SessionDep, settings: SettingsDep) -> PaymentSe
     async def validator(url: str) -> None:
         await validate_payment_webhook(url, settings)
 
-    return PaymentService(session, webhook_validator=validator)
+    return PaymentService(
+        session,
+        webhook_validator=validator,
+        max_pending_outbox_rows=settings.outbox_max_pending_rows,
+        max_pending_outbox_bytes=settings.outbox_max_pending_bytes,
+        capacity_retry_after_seconds=settings.outbox_capacity_retry_after_seconds,
+    )
 
 
 PaymentServiceDep = Annotated[PaymentService, Depends(get_payment_service)]

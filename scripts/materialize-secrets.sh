@@ -30,4 +30,6 @@ write_secret() {
 write_secret API_KEY api_key
 write_secret WEBHOOK_SIGNING_SECRET webhook_secret
 write_secret POSTGRES_PASSWORD postgres_password
+write_secret POSTGRES_API_PASSWORD postgres_api_password
+write_secret POSTGRES_CONSUMER_PASSWORD postgres_consumer_password
 write_secret RABBITMQ_PASSWORD rabbitmq_password

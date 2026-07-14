@@ -19,6 +19,8 @@ $secretFiles = [ordered]@{
     'API_KEY' = 'api_key'
     'WEBHOOK_SIGNING_SECRET' = 'webhook_secret'
     'POSTGRES_PASSWORD' = 'postgres_password'
+    'POSTGRES_API_PASSWORD' = 'postgres_api_password'
+    'POSTGRES_CONSUMER_PASSWORD' = 'postgres_consumer_password'
     'RABBITMQ_PASSWORD' = 'rabbitmq_password'
 }
 $environmentValues = @{}

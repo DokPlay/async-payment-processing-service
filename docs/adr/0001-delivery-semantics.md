@@ -1,5 +1,7 @@
 # ADR-0001: at-least-once, Transactional Outbox и идемпотентные границы
 
+[English](0001-delivery-semantics.en.md) | **Русский**
+
 - Статус: принято
 - Дата: 2026-07-12
 

@@ -53,7 +53,7 @@ jobs:
           sh scripts/materialize-secrets.sh
           docker compose up --build --wait
       - name: Check migration drift against PostgreSQL
-        run: docker compose exec -T api alembic check
+        run: docker compose run --rm --no-deps -T migration alembic check
       - name: Integration tests
         run: uv run pytest -m integration
       - name: Compose diagnostics

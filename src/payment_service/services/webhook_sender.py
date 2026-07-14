@@ -9,8 +9,10 @@ import ipaddress
 import json
 import socket
 from collections.abc import Awaitable, Callable, Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from threading import BoundedSemaphore
 from typing import Any
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
@@ -23,6 +25,7 @@ from payment_service.observability import inject_trace_context
 
 ResolverResult = Iterable[str]
 Resolver = Callable[[str, int], Awaitable[ResolverResult]]
+_DNS_RESOLVER_MAX_WORKERS = 4
 
 
 class UnsafeWebhookURLError(ValueError):
@@ -204,20 +207,53 @@ def validate_webhook_url_for_creation(
         raise UnsafeWebhookURLError("webhook target is not a public unicast address")
 
 
-async def _default_resolver(hostname: str, port: int) -> tuple[str, ...]:
-    def resolve() -> tuple[str, ...]:
-        records = socket.getaddrinfo(
-            hostname,
-            port,
-            type=socket.SOCK_STREAM,
-        )
-        # Preserve resolver/OS preference order and remove duplicates.
-        return tuple(dict.fromkeys(str(record[4][0]) for record in records))
+def _resolve_hostname(hostname: str, port: int) -> tuple[str, ...]:
+    records = socket.getaddrinfo(
+        hostname,
+        port,
+        type=socket.SOCK_STREAM,
+    )
+    # Preserve resolver/OS preference order and remove duplicates.
+    return tuple(dict.fromkeys(str(record[4][0]) for record in records))
 
-    try:
-        return await asyncio.to_thread(resolve)
-    except socket.gaierror as exc:
-        raise WebhookResolutionError("webhook hostname resolution failed") from exc
+
+class _BoundedResolverPool:
+    """Isolate blocking DNS work and refuse backlog beyond worker capacity."""
+
+    def __init__(self, max_workers: int) -> None:
+        self._capacity = BoundedSemaphore(max_workers)
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="webhook-dns",
+        )
+
+    async def resolve(self, hostname: str, port: int) -> tuple[str, ...]:
+        if not self._capacity.acquire(blocking=False):
+            raise WebhookResolutionError("webhook resolver capacity unavailable")
+
+        try:
+            worker = self._executor.submit(_resolve_hostname, hostname, port)
+        except RuntimeError as exc:
+            self._capacity.release()
+            raise WebhookResolutionError("webhook resolver unavailable") from exc
+
+        worker.add_done_callback(self._release_capacity)
+        try:
+            # The waiter may time out, but the worker keeps its admission slot
+            # until the blocking resolver call itself has actually finished.
+            return await asyncio.shield(asyncio.wrap_future(worker))
+        except socket.gaierror as exc:
+            raise WebhookResolutionError("webhook hostname resolution failed") from exc
+
+    def _release_capacity(self, _: Future[tuple[str, ...]]) -> None:
+        self._capacity.release()
+
+
+_DNS_RESOLVER_POOL = _BoundedResolverPool(_DNS_RESOLVER_MAX_WORKERS)
+
+
+async def _default_resolver(hostname: str, port: int) -> tuple[str, ...]:
+    return await _DNS_RESOLVER_POOL.resolve(hostname, port)
 
 
 async def validate_webhook_target(

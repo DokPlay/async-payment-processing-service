@@ -2,7 +2,6 @@ name: payment-service
 
 x-app-environment: &app-environment
   APP_ENV: ${APP_ENV:-local}
-  POSTGRES_USER: ${POSTGRES_USER:-payments}
   POSTGRES_HOST: postgres
   POSTGRES_PORT: 5432
   POSTGRES_DB: ${POSTGRES_DB:-payments}
@@ -17,7 +16,12 @@ x-app-environment: &app-environment
   OUTBOX_RETENTION_HOURS: ${OUTBOX_RETENTION_HOURS:-168}
   OUTBOX_CLEANUP_INTERVAL_SECONDS: ${OUTBOX_CLEANUP_INTERVAL_SECONDS:-3600}
   OUTBOX_CLEANUP_BATCH_SIZE: ${OUTBOX_CLEANUP_BATCH_SIZE:-1000}
+  OUTBOX_MAX_PENDING_ROWS: ${OUTBOX_MAX_PENDING_ROWS:-100000}
+  OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-268435456}
+  OUTBOX_CAPACITY_RETRY_AFTER_SECONDS: ${OUTBOX_CAPACITY_RETRY_AFTER_SECONDS:-5}
   MAX_REQUEST_BODY_BYTES: ${MAX_REQUEST_BODY_BYTES:-65536}
+  REQUEST_BODY_READ_TIMEOUT_SECONDS: ${REQUEST_BODY_READ_TIMEOUT_SECONDS:-10}
+  MAX_INCOMPLETE_BODY_REQUESTS: ${MAX_INCOMPLETE_BODY_REQUESTS:-100}
   WEBHOOK_CONNECT_TIMEOUT_SECONDS: ${WEBHOOK_CONNECT_TIMEOUT_SECONDS:-2}
   WEBHOOK_READ_TIMEOUT_SECONDS: ${WEBHOOK_READ_TIMEOUT_SECONDS:-5}
   WEBHOOK_TOTAL_TIMEOUT_SECONDS: ${WEBHOOK_TOTAL_TIMEOUT_SECONDS:-10}
@@ -103,20 +107,40 @@ services:
       start_period: 20s
     stop_grace_period: 30s
 
+  migration:
+    <<: *app-service
+    command: ["migrate"]
+    environment:
+      <<: *app-environment
+      SERVICE_ROLE: migration
+      POSTGRES_USER: ${POSTGRES_USER:-payments}
+      POSTGRES_API_USER: ${POSTGRES_API_USER:-payments_api}
+      POSTGRES_CONSUMER_USER: ${POSTGRES_CONSUMER_USER:-payments_consumer}
+    secrets:
+      - postgres_password
+      - postgres_api_password
+      - postgres_consumer_password
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   api:
     <<: *app-service
     command: ["api"]
     environment:
       <<: *app-environment
       SERVICE_ROLE: api
+      POSTGRES_USER: ${POSTGRES_API_USER:-payments_api}
     secrets:
       - api_key
-      - postgres_password
+      - source: postgres_api_password
+        target: postgres_password
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     depends_on:
-      postgres:
-        condition: service_healthy
+      migration:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "/app/scripts/healthcheck_api.py"]
       interval: 5s
@@ -130,9 +154,11 @@ services:
     environment:
       <<: *app-environment
       SERVICE_ROLE: consumer
+      POSTGRES_USER: ${POSTGRES_CONSUMER_USER:-payments_consumer}
     secrets:
       - webhook_secret
-      - postgres_password
+      - source: postgres_consumer_password
+        target: postgres_password
       - rabbitmq_password
     depends_on:
       postgres:
@@ -210,5 +236,9 @@ secrets:
     file: ./.secrets/webhook_secret
   postgres_password:
     file: ./.secrets/postgres_password
+  postgres_api_password:
+    file: ./.secrets/postgres_api_password
+  postgres_consumer_password:
+    file: ./.secrets/postgres_consumer_password
   rabbitmq_password:
     file: ./.secrets/rabbitmq_password

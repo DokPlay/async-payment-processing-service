@@ -72,6 +72,10 @@ async def create_payment(
     response.headers["Location"] = f"/api/v1/payments/{result.payment.id}"
     if result.replayed:
         response.headers["Idempotency-Replayed"] = "true"
+    if result.remaining_outbox_rows is not None:
+        response.headers["X-Outbox-Remaining-Rows"] = str(result.remaining_outbox_rows)
+    if result.remaining_outbox_bytes is not None:
+        response.headers["X-Outbox-Remaining-Bytes"] = str(result.remaining_outbox_bytes)
     return PaymentAccepted(
         payment_id=result.payment.id,
         status=result.payment.status,

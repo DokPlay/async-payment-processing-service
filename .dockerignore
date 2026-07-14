@@ -20,4 +20,5 @@ tests
 tmp
 dist
 build
-README.md
+README*.md
+LICENSE

@@ -1,5 +1,7 @@
 # ADR-0002: эволюция Transactional Outbox к WAL/CDC
 
+[English](0002-outbox-evolution.en.md) | **Русский**
+
 - Статус: **Proposed**
 - Дата: 2026-07-12
 - Область решения: путь публикации committed payment events из PostgreSQL в RabbitMQ

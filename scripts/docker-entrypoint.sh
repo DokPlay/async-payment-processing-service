@@ -10,6 +10,9 @@ case "$role" in
     api)
         exec /app/scripts/entrypoint-api.sh "$@"
         ;;
+    migrate)
+        exec /app/scripts/entrypoint-migrate.sh "$@"
+        ;;
     consumer)
         exec python -m payment_service.worker "$@"
         ;;

@@ -21,6 +21,8 @@ from payment_service.observability import configure_tracing
 
 def create_app(container: ApplicationContainer | None = None) -> FastAPI:
     resolved_container = container or create_container()
+    if resolved_container.settings.service_role not in {"all", "api"}:
+        raise RuntimeError("API runtime requires SERVICE_ROLE=api or SERVICE_ROLE=all")
     tracing = configure_tracing(resolved_container.settings)
 
     @asynccontextmanager
@@ -41,6 +43,8 @@ def create_app(container: ApplicationContainer | None = None) -> FastAPI:
     app.add_middleware(
         RequestBodyLimitMiddleware,
         max_body_bytes=resolved_container.settings.max_request_body_bytes,
+        body_read_timeout_seconds=(resolved_container.settings.request_body_read_timeout_seconds),
+        max_incomplete_body_requests=(resolved_container.settings.max_incomplete_body_requests),
     )
 
     @app.middleware("http")

@@ -1,9 +1,6 @@
 #!/bin/sh
 set -eu
 
-echo "Applying database migrations..."
-alembic upgrade head
-
 echo "Starting HTTP API..."
 log_level=$(printf '%s' "${LOG_LEVEL:-INFO}" | tr '[:upper:]' '[:lower:]')
 exec uvicorn payment_service.api.main:app \

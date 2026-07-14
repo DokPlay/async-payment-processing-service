@@ -8,11 +8,12 @@ from uuid import uuid4
 import pytest
 from opentelemetry.sdk.trace import TracerProvider
 
-from payment_service.db.models import Outbox, Payment
+from payment_service.db.models import Outbox, OutboxCapacity, Payment
 from payment_service.domain.enums import Currency, PaymentStatus, WebhookStatus
 from payment_service.domain.errors import (
     IdempotencyConflictError,
     InvalidWebhookURLError,
+    OutboxCapacityExceededError,
     PaymentNotFoundError,
     ServiceUnavailableError,
 )
@@ -81,7 +82,7 @@ class FakeTransaction:
 class FakeSession:
     def __init__(
         self,
-        scalar_results: list[Payment | None],
+        scalar_results: list[Payment | OutboxCapacity | None],
         get_result: Payment | None = None,
     ) -> None:
         self.scalar_results = scalar_results
@@ -92,7 +93,7 @@ class FakeSession:
     def begin(self) -> FakeTransaction:
         return FakeTransaction()
 
-    async def scalar(self, _: object) -> Payment | None:
+    async def scalar(self, _: object) -> Payment | OutboxCapacity | None:
         return self.scalar_results.pop(0)
 
     async def get(self, _: object, __: object) -> Payment | None:
@@ -123,6 +124,10 @@ def existing_payment(fingerprint: str) -> Payment:
         created_at=now,
         updated_at=now,
     )
+
+
+def outbox_capacity(*, rows: int = 0, bytes_: int = 0) -> OutboxCapacity:
+    return OutboxCapacity(id=1, pending_rows=rows, pending_bytes=bytes_)
 
 
 @pytest.mark.asyncio
@@ -184,7 +189,8 @@ async def test_service_creates_one_payment_and_one_outbox_intent(
         "payment_service.services.payment_service.uuid4",
         lambda: next(generated_ids),
     )
-    session = FakeSession([inserted])
+    capacity = outbox_capacity(rows=2, bytes_=100)
+    session = FakeSession([inserted, capacity])
     validated_urls: list[str] = []
 
     async def validator(url: str) -> None:
@@ -218,6 +224,41 @@ async def test_service_creates_one_payment_and_one_outbox_intent(
     assert event.headers["x-attempt"] == 1
     assert event.headers["traceparent"].split("-")[1] == expected_trace_id
     assert "baggage" not in event.headers
+    assert event.reserved_bytes > 0
+    assert capacity.pending_rows == 3
+    assert capacity.pending_bytes == 100 + event.reserved_bytes
+    assert result.remaining_outbox_rows == 99_997
+    assert result.remaining_outbox_bytes == 268_435_356 - event.reserved_bytes
+
+
+@pytest.mark.asyncio
+async def test_new_payment_is_rejected_when_global_outbox_budget_is_full() -> None:
+    request = payment_request()
+    inserted = existing_payment(request_fingerprint(request))
+    capacity = outbox_capacity(rows=10, bytes_=100)
+    session = FakeSession([inserted, capacity])
+    service = PaymentService(  # type: ignore[arg-type]
+        session,
+        max_pending_outbox_rows=10,
+        max_pending_outbox_bytes=10_000,
+        capacity_retry_after_seconds=7,
+    )
+
+    with pytest.raises(OutboxCapacityExceededError) as raised:
+        await service.create_payment(
+            request,
+            idempotency_key="invoice-new",
+            request_id="request-new",
+        )
+
+    assert raised.value.response_headers == {
+        "Retry-After": "7",
+        "X-Outbox-Remaining-Rows": "0",
+        "X-Outbox-Remaining-Bytes": "9900",
+    }
+    assert capacity.pending_rows == 10
+    assert capacity.pending_bytes == 100
+    assert session.added == []
 
 
 @pytest.mark.asyncio

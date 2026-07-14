@@ -45,3 +45,23 @@ class ServiceUnavailableError(ApplicationError):
     status_code = 503
     code = "service_unavailable"
     message = "The service database is temporarily unavailable"
+
+
+class OutboxCapacityExceededError(ApplicationError):
+    status_code = 503
+    code = "outbox_capacity_exhausted"
+    message = "Payment intake is temporarily paused while queued events are published"
+
+    def __init__(
+        self,
+        *,
+        retry_after_seconds: int,
+        remaining_rows: int,
+        remaining_bytes: int,
+    ) -> None:
+        self.response_headers = {
+            "Retry-After": str(retry_after_seconds),
+            "X-Outbox-Remaining-Rows": str(max(remaining_rows, 0)),
+            "X-Outbox-Remaining-Bytes": str(max(remaining_bytes, 0)),
+        }
+        super().__init__()

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -12,12 +14,15 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from payment_service.db.models import Outbox
+from payment_service.db.models import Outbox, OutboxCapacity
 from payment_service.domain.enums import Currency, PaymentStatus, WebhookStatus
 from payment_service.messaging.broker import build_broker
 from payment_service.messaging.consumer import (
+    InvalidEventProvenance,
     PaymentConsumer,
+    PaymentCreatedEvent,
     PaymentMissingError,
+    RetryLineageError,
 )
 from payment_service.messaging.retry import (
     InvalidAttemptHeader,
@@ -82,6 +87,7 @@ class FakeMessage:
             "x-original-event-id": str(EVENT_ID),
         }
         self.message_id = str(EVENT_ID)
+        self.correlation_id = str(PAYMENT_ID)
         self.acked = False
         self.nacked = False
         self.rejected = False
@@ -171,11 +177,39 @@ class StubPaymentConsumer(PaymentConsumer):
         self.load_error = load_error
         self.checkpoints: list[GatewayResult] = []
         self.delivery_updates: list[tuple[WebhookDeliveryResult, bool]] = []
+        self.authoritative_attempt = 1
+
+    @asynccontextmanager
+    async def _serialize_event(
+        self,
+        event: PaymentCreatedEvent,
+    ) -> AsyncIterator[None]:
+        yield
+
+    async def _load_authoritative_payment(  # type: ignore[override]
+        self,
+        event: PaymentCreatedEvent,
+    ) -> SimpleNamespace | None:
+        if self.load_error is not None:
+            raise self.load_error
+        return self.payment
 
     async def _load_payment(self, payment_id: UUID) -> SimpleNamespace | None:  # type: ignore[override]
         if self.load_error is not None:
             raise self.load_error
         return self.payment
+
+    async def _authoritative_attempt(self, event: PaymentCreatedEvent) -> int:
+        return self.authoritative_attempt
+
+    async def _advance_retry_generation(
+        self,
+        event: PaymentCreatedEvent,
+        attempt: int,
+    ) -> None:
+        if attempt != self.authoritative_attempt:
+            raise RetryLineageError
+        self.authoritative_attempt += 1
 
     async def _persist_terminal_checkpoint(
         self,
@@ -190,12 +224,18 @@ class StubPaymentConsumer(PaymentConsumer):
 
     async def _persist_webhook_result(
         self,
-        payment_id: UUID,
+        event: PaymentCreatedEvent,
+        attempt: int,
         delivery: WebhookDeliveryResult,
         *,
         exhausted: bool,
+        advance_retry: bool,
     ) -> None:
+        if attempt != self.authoritative_attempt:
+            raise RetryLineageError
         self.delivery_updates.append((delivery, exhausted))
+        if advance_retry:
+            self.authoritative_attempt += 1
 
 
 def make_consumer(
@@ -324,6 +364,35 @@ async def test_consumer_duplicate_delivered_message_acks_without_side_effects() 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("forged_attempt", [2, 3])
+async def test_forged_retry_generation_is_rejected_before_webhook_state_changes(
+    forged_attempt: int,
+) -> None:
+    payment = payment_record(status=PaymentStatus.FAILED)
+    retryable = WebhookDeliveryResult(
+        delivered=False,
+        retryable=True,
+        status_code=503,
+        error="HTTP 503",
+    )
+    consumer, topology, gateway, sender = make_consumer(
+        payment=payment,
+        delivery=retryable,
+    )
+    message = FakeMessage(attempt=forged_attempt)
+
+    await consumer.handle(event_payload(), message)
+
+    assert message.rejected is True
+    assert message.requeue is False
+    assert gateway.calls == []
+    assert sender.calls == []
+    assert consumer.delivery_updates == []
+    assert topology.retry_publisher_1.calls == []
+    assert topology.retry_publisher_2.calls == []
+
+
+@pytest.mark.asyncio
 async def test_consumer_terminal_payment_retries_only_webhook_after_confirm() -> None:
     payment = payment_record(status=PaymentStatus.FAILED)
     delivery = WebhookDeliveryResult(
@@ -374,7 +443,35 @@ async def test_retry_publish_failure_explicitly_nacks_original_delivery() -> Non
 
 
 @pytest.mark.asyncio
-async def test_consumer_technical_failure_retries_then_finally_rejects_to_dlq() -> None:
+async def test_redelivery_republishes_authorized_retry_without_duplicate_webhook() -> None:
+    payment = payment_record(status=PaymentStatus.FAILED)
+    delivery = WebhookDeliveryResult(
+        delivered=False,
+        retryable=True,
+        status_code=503,
+        error="HTTP 503",
+    )
+    consumer, topology, _, sender = make_consumer(payment=payment, delivery=delivery)
+    topology.retry_publisher_1.confirmation = RuntimeError("retry queue unavailable")
+
+    first = FakeMessage(attempt=1)
+    await consumer.handle(event_payload(), first)
+    assert first.nacked is True
+    assert consumer.authoritative_attempt == 2
+
+    topology.retry_publisher_1.confirmation = True
+    redelivery = FakeMessage(attempt=1)
+    await consumer.handle(event_payload(), redelivery)
+
+    assert redelivery.acked is True
+    assert len(sender.calls) == 1
+    assert consumer.delivery_updates == [(delivery, False)]
+    assert len(topology.retry_publisher_1.calls) == 2
+    assert topology.retry_publisher_1.calls[-1][1]["headers"]["x-attempt"] == 2
+
+
+@pytest.mark.asyncio
+async def test_unverified_database_failure_requeues_without_trusting_attempt_header() -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -387,8 +484,9 @@ async def test_consumer_technical_failure_retries_then_finally_rejects_to_dlq() 
     with tracer.start_as_current_span("attempt-2"):
         await first_consumer.handle(event_payload(), first_message)
 
-    assert len(topology.retry_publisher_2.calls) == 1
-    assert first_message.acked is True
+    assert topology.retry_publisher_2.calls == []
+    assert first_message.nacked is True
+    assert first_message.requeue is True
 
     final_consumer, final_topology, _, _ = make_consumer(
         load_error=RuntimeError("database unavailable"),
@@ -401,17 +499,13 @@ async def test_consumer_technical_failure_retries_then_finally_rejects_to_dlq() 
     provider.shutdown()
 
     assert final_message.acked is False
-    assert final_message.rejected is True
-    assert final_message.requeue is False
+    assert final_message.rejected is False
+    assert final_message.nacked is True
+    assert final_message.requeue is True
     assert final_topology.retry_publisher_1.calls == []
     assert final_topology.retry_publisher_2.calls == []
     spans = {span.name: span for span in exporter.get_finished_spans()}
-    assert spans["attempt-2"].status.status_code.name == "ERROR"
-    assert {event.name for event in spans["attempt-2"].events} == {
-        "payment.processing.failure",
-        "payment.retry.scheduled",
-    }
-    assert spans["attempt-3"].status.status_code.name == "ERROR"
+    assert [event.name for event in spans["attempt-2"].events] == ["payment.processing.failure"]
     assert [event.name for event in spans["attempt-3"].events] == ["payment.processing.failure"]
 
 
@@ -469,6 +563,53 @@ async def test_consumer_missing_payment_and_mismatched_event_header_are_dlq() ->
     assert mismatch_message.rejected is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "identity_failure",
+    ["missing_original_header", "message_id", "correlation_id"],
+)
+async def test_consumer_rejects_unbound_broker_identity_before_side_effects(
+    identity_failure: str,
+) -> None:
+    payment = payment_record(status=PaymentStatus.PENDING)
+    consumer, topology, gateway, sender = make_consumer(payment=payment)
+    message = FakeMessage()
+    if identity_failure == "missing_original_header":
+        del message.headers["x-original-event-id"]
+    elif identity_failure == "message_id":
+        message.message_id = "untrusted-message-id"
+    else:
+        message.correlation_id = "untrusted-payment-id"
+
+    await consumer.handle(event_payload(), message)
+
+    assert message.rejected is True
+    assert message.requeue is False
+    assert message.acked is False
+    assert gateway.calls == []
+    assert sender.calls == []
+    assert topology.retry_publisher_1.calls == []
+
+
+@pytest.mark.asyncio
+async def test_consumer_rejects_unknown_provenance_before_side_effects() -> None:
+    payment = payment_record(status=PaymentStatus.PENDING)
+    consumer, topology, gateway, sender = make_consumer(
+        payment=payment,
+        load_error=InvalidEventProvenance("unknown outbox event"),
+    )
+    message = FakeMessage()
+
+    await consumer.handle(event_payload(), message)
+
+    assert message.rejected is True
+    assert message.requeue is False
+    assert message.acked is False
+    assert gateway.calls == []
+    assert sender.calls == []
+    assert topology.retry_publisher_1.calls == []
+
+
 class FakeTransaction:
     async def __aenter__(self) -> None:
         return None
@@ -478,8 +619,13 @@ class FakeTransaction:
 
 
 class FakeSession:
-    def __init__(self, payment: SimpleNamespace | None = None) -> None:
+    def __init__(
+        self,
+        payment: SimpleNamespace | None = None,
+        outbox: Outbox | None = None,
+    ) -> None:
         self.payment = payment
+        self.outbox = outbox
 
     async def __aenter__(self) -> FakeSession:
         return self
@@ -493,16 +639,43 @@ class FakeSession:
     async def get(self, model: object, payment_id: UUID) -> SimpleNamespace | None:
         return self.payment
 
-    async def scalar(self, statement: object) -> SimpleNamespace | None:
+    async def scalar(self, statement: Any) -> SimpleNamespace | Outbox | None:
+        descriptions = getattr(statement, "column_descriptions", [])
+        if descriptions and descriptions[0].get("entity") is Outbox:
+            return self.outbox
         return self.payment
+
+
+class ProvenanceSession(FakeSession):
+    def __init__(
+        self,
+        payment: SimpleNamespace | None,
+        outbox: Outbox | None,
+    ) -> None:
+        super().__init__(payment)
+        self.outbox = outbox
+        self.locked_models: list[object] = []
+
+    async def get(
+        self,
+        model: object,
+        object_id: UUID,
+        **kwargs: Any,
+    ) -> SimpleNamespace | Outbox | None:
+        assert kwargs == {"with_for_update": True}
+        self.locked_models.append(model)
+        if model is Outbox:
+            return self.outbox
+        return await super().get(model, object_id)
 
 
 @pytest.mark.asyncio
 async def test_consumer_database_checkpoint_and_delivery_state_helpers() -> None:
     payment = payment_record(status=PaymentStatus.PENDING)
+    outbox = outbox_event()
     topology = FakeTopology()
     consumer = PaymentConsumer(
-        session_factory=lambda: FakeSession(payment),  # type: ignore[arg-type,return-value]
+        session_factory=lambda: FakeSession(payment, outbox),  # type: ignore[arg-type,return-value]
         topology=topology,  # type: ignore[arg-type]
         gateway=FakeGateway(GatewayResult(PaymentStatus.SUCCEEDED)),  # type: ignore[arg-type]
         webhook_sender=FakeWebhookSender(  # type: ignore[arg-type]
@@ -521,7 +694,14 @@ async def test_consumer_database_checkpoint_and_delivery_state_helpers() -> None
     assert payment.processed_at == NOW
 
     delivered = WebhookDeliveryResult(True, False, 204)
-    await consumer._persist_webhook_result(PAYMENT_ID, delivered, exhausted=False)
+    event = PaymentCreatedEvent.model_validate(event_payload())
+    await consumer._persist_webhook_result(
+        event,
+        1,
+        delivered,
+        exhausted=False,
+        advance_retry=False,
+    )
     assert payment.webhook_attempts == 1
     assert payment.webhook_status == WebhookStatus.DELIVERED
     assert payment.webhook_delivered_at == NOW
@@ -548,9 +728,38 @@ class FakeOutboxSession(FakeSession):
     def __init__(self, rows: list[Outbox]) -> None:
         super().__init__()
         self.rows = rows
+        self.capacity = OutboxCapacity(
+            id=1,
+            pending_rows=len(rows),
+            pending_bytes=sum(event.reserved_bytes for event in rows),
+        )
 
     async def scalars(self, statement: object) -> FakeScalarResult:
         return FakeScalarResult(self.rows)
+
+    async def scalar(self, statement: object) -> OutboxCapacity:
+        return self.capacity
+
+
+class UnavailableOutboxSession:
+    async def __aenter__(self) -> None:
+        raise OSError("database unavailable")
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+
+class StoppingUnavailableSessionFactory:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.relay: OutboxRelay | None = None
+
+    def __call__(self) -> UnavailableOutboxSession:
+        self.calls += 1
+        if self.calls == 2:
+            assert self.relay is not None
+            self.relay.stop()
+        return UnavailableOutboxSession()
 
 
 def outbox_event() -> Outbox:
@@ -560,21 +769,131 @@ def outbox_event() -> Outbox:
         event_type="payment.created.v1",
         schema_version=1,
         payload={"payment_id": str(PAYMENT_ID)},
-        headers={"traceparent": TRACEPARENT, "tracestate": TRACESTATE},
+        headers={
+            "x-attempt": 1,
+            "traceparent": TRACEPARENT,
+            "tracestate": TRACESTATE,
+        },
         created_at=NOW,
         published_at=None,
         attempts=0,
         next_attempt_at=NOW,
         last_error=None,
+        reserved_bytes=128,
     )
+
+
+def published_outbox_event() -> Outbox:
+    event = outbox_event()
+    event.payload = event_payload()
+    event.published_at = NOW
+    return event
+
+
+def consumer_with_session(session: ProvenanceSession) -> PaymentConsumer:
+    return PaymentConsumer(
+        session_factory=lambda: session,  # type: ignore[arg-type,return-value]
+        topology=FakeTopology(),  # type: ignore[arg-type]
+        gateway=FakeGateway(GatewayResult(PaymentStatus.SUCCEEDED)),  # type: ignore[arg-type]
+        webhook_sender=FakeWebhookSender(  # type: ignore[arg-type]
+            WebhookDeliveryResult(True, False, 204),
+        ),
+        clock=lambda: NOW,
+    )
+
+
+@pytest.mark.asyncio
+async def test_authoritative_event_binding_accepts_published_outbox_event() -> None:
+    payment = payment_record(status=PaymentStatus.PENDING)
+    session = ProvenanceSession(payment, published_outbox_event())
+    consumer = consumer_with_session(session)
+    event = PaymentCreatedEvent.model_validate(event_payload())
+
+    selected = await consumer._load_authoritative_payment(event)
+
+    assert selected is payment
+    assert [model.__name__ for model in session.locked_models] == ["Outbox", "Payment"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        "missing",
+        "unpublished",
+        "aggregate_id",
+        "event_type",
+        "schema_version",
+        "payload",
+    ],
+)
+async def test_authoritative_event_binding_rejects_untrusted_delivery(tamper: str) -> None:
+    payment = payment_record(status=PaymentStatus.PENDING)
+    event_row = None if tamper == "missing" else published_outbox_event()
+    if event_row is not None:
+        if tamper == "unpublished":
+            event_row.published_at = None
+        elif tamper == "aggregate_id":
+            event_row.aggregate_id = UUID("99999999-9999-4999-8999-999999999999")
+        elif tamper == "event_type":
+            event_row.event_type = "payment.refunded.v1"
+        elif tamper == "schema_version":
+            event_row.schema_version = 2
+        elif tamper == "payload":
+            event_row.payload = event_payload() | {
+                "payment_id": "99999999-9999-4999-8999-999999999999",
+            }
+    session = ProvenanceSession(payment, event_row)
+    consumer = consumer_with_session(session)
+    event = PaymentCreatedEvent.model_validate(event_payload())
+
+    with pytest.raises(InvalidEventProvenance):
+        await consumer._load_authoritative_payment(event)
+
+
+@pytest.mark.asyncio
+async def test_webhook_checkpoint_atomically_advances_durable_generation() -> None:
+    payment = payment_record(status=PaymentStatus.FAILED)
+    event = outbox_event()
+    consumer = PaymentConsumer(
+        session_factory=lambda: FakeSession(payment, event),  # type: ignore[arg-type,return-value]
+        topology=FakeTopology(),  # type: ignore[arg-type]
+        gateway=FakeGateway(GatewayResult(PaymentStatus.SUCCEEDED)),  # type: ignore[arg-type]
+        webhook_sender=FakeWebhookSender(WebhookDeliveryResult(True, False, 204)),  # type: ignore[arg-type]
+        clock=lambda: NOW,
+    )
+    parsed = PaymentCreatedEvent.model_validate(event_payload())
+    retryable = WebhookDeliveryResult(False, True, 503, "HTTP 503")
+
+    await consumer._persist_webhook_result(
+        parsed,
+        1,
+        retryable,
+        exhausted=False,
+        advance_retry=True,
+    )
+
+    assert payment.webhook_attempts == 1
+    assert event.headers["x-attempt"] == 2
+    with pytest.raises(RetryLineageError):
+        await consumer._persist_webhook_result(
+            parsed,
+            1,
+            retryable,
+            exhausted=False,
+            advance_retry=True,
+        )
+    assert payment.webhook_attempts == 1
+    assert event.headers["x-attempt"] == 2
 
 
 @pytest.mark.asyncio
 async def test_outbox_relay_marks_published_only_after_confirm() -> None:
     event = outbox_event()
     publisher = FakePublisher(True)
+    session = FakeOutboxSession([event])
     relay = OutboxRelay(
-        session_factory=lambda: FakeOutboxSession([event]),  # type: ignore[arg-type,return-value]
+        session_factory=lambda: session,  # type: ignore[arg-type,return-value]
         publisher=publisher,  # type: ignore[arg-type]
         clock=lambda: NOW,
     )
@@ -590,6 +909,8 @@ async def test_outbox_relay_marks_published_only_after_confirm() -> None:
     assert options["message_id"] == str(EVENT_ID)
     assert options["correlation_id"] == str(PAYMENT_ID)
     assert publisher.trace_ids == [int(TRACE_ID_HEX, 16)]
+    assert session.capacity.pending_rows == 0
+    assert session.capacity.pending_bytes == 0
 
 
 @pytest.mark.asyncio
@@ -597,8 +918,9 @@ async def test_outbox_relay_failure_is_rescheduled_without_terminal_cutoff() -> 
     event = outbox_event()
     event.attempts = 7
     publisher = FakePublisher(RuntimeError("broker unavailable"))
+    session = FakeOutboxSession([event])
     relay = OutboxRelay(
-        session_factory=lambda: FakeOutboxSession([event]),  # type: ignore[arg-type,return-value]
+        session_factory=lambda: session,  # type: ignore[arg-type,return-value]
         publisher=publisher,  # type: ignore[arg-type]
         clock=lambda: NOW,
         error_backoff_base_seconds=1,
@@ -612,6 +934,8 @@ async def test_outbox_relay_failure_is_rescheduled_without_terminal_cutoff() -> 
     assert event.attempts == 8
     assert event.next_attempt_at == NOW + timedelta(seconds=128)
     assert event.last_error == "RuntimeError: broker unavailable"
+    assert session.capacity.pending_rows == 1
+    assert session.capacity.pending_bytes == event.reserved_bytes
 
 
 @pytest.mark.asyncio
@@ -629,6 +953,36 @@ async def test_outbox_relay_stops_cleanly_without_polling() -> None:
             publisher=FakePublisher(),  # type: ignore[arg-type]
             batch_size=0,
         )
+
+
+@pytest.mark.asyncio
+async def test_outbox_relay_backs_off_and_logs_only_first_database_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    factory = StoppingUnavailableSessionFactory()
+    relay = OutboxRelay(
+        session_factory=factory,  # type: ignore[arg-type]
+        publisher=FakePublisher(),  # type: ignore[arg-type]
+        error_backoff_base_seconds=0.001,
+        error_backoff_cap_seconds=0.001,
+    )
+    factory.relay = relay
+
+    with caplog.at_level("WARNING", logger="payment_service.services.outbox_relay"):
+        await relay.run()
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "payment_service.services.outbox_relay"
+    ]
+    assert factory.calls == 2
+    assert [record.getMessage() for record in records] == [
+        "outbox relay iteration failed",
+        "outbox relay still unavailable; retry delayed",
+    ]
+    assert records[0].exc_info is not None
+    assert records[1].exc_info is None
 
 
 @pytest.mark.parametrize(

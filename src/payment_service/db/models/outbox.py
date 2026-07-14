@@ -28,6 +28,7 @@ class Outbox(Base):
     __table_args__ = (
         CheckConstraint("schema_version > 0", name="schema_version_positive"),
         CheckConstraint("attempts >= 0", name="attempts_nonnegative"),
+        CheckConstraint("reserved_bytes > 0", name="reserved_bytes_positive"),
         Index(
             "ux_outbox_payment_created",
             "aggregate_id",
@@ -71,3 +72,4 @@ class Outbox(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reserved_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=1)

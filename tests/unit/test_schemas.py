@@ -1,5 +1,6 @@
 """Validation and serialization tests for the public API contracts."""
 
+import socket
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -12,6 +13,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, Request, Response
 from pydantic import SecretStr, ValidationError
+from pydantic_settings import SettingsError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.base import RequestResponseEndpoint
 
@@ -32,7 +34,9 @@ from payment_service.domain.errors import (
     InvalidApiKeyError,
     InvalidWebhookURLError,
     MissingApiKeyError,
+    OutboxCapacityExceededError,
     PaymentNotFoundError,
+    ServiceUnavailableError,
 )
 from payment_service.schemas.payments import (
     MAX_METADATA_BYTES,
@@ -250,6 +254,380 @@ def test_explicit_connection_urls_override_component_secrets(tmp_path: Path) -> 
     assert settings.rabbitmq_url == rabbitmq_url
 
 
+@pytest.mark.parametrize("service_role", ["api", "all"])
+@pytest.mark.parametrize(
+    "api_key",
+    [
+        "local-development-api-key",
+        "local-luna-public-demo-api-key-not-for-production",
+        "local-" + "a" * MIN_PRODUCTION_SECRET_BYTES,
+        "EXAMPLE-" + "b" * MIN_PRODUCTION_SECRET_BYTES,
+        "test-" + "c" * MIN_PRODUCTION_SECRET_BYTES,
+        "rotated-change-me-" + "d" * MIN_PRODUCTION_SECRET_BYTES,
+        "e" * (MIN_PRODUCTION_SECRET_BYTES - 1),
+        "\u200blocal-luna-public-demo-api-key-not-for-production",
+        "lo\u200bcal-luna-public-demo-api-key-not-for-production",
+        "local-luna\u00a0public-demo-api-key-not-for-production",
+    ],
+)
+def test_staging_api_roles_reject_public_or_weak_api_keys(
+    service_role: str,
+    api_key: str,
+) -> None:
+    with pytest.raises(ValidationError, match=r"API_KEY.*staging"):
+        Settings(
+            app_env="staging",
+            service_role=service_role,  # type: ignore[arg-type]
+            api_key=SecretStr(api_key),
+            postgres_password=SecretStr("f1" * MIN_PRODUCTION_SECRET_BYTES),
+            _env_file=None,
+        )
+
+
+@pytest.mark.parametrize("source", ["environment", "file"])
+@pytest.mark.parametrize(
+    "api_key",
+    [
+        "local-luna-public-demo-api-key-not-for-production",
+        "\u2060local-luna-public-demo-api-key-not-for-production",
+        "lo\u200ecal-luna-public-demo-api-key-not-for-production",
+    ],
+)
+def test_staging_api_rejects_public_key_from_runtime_sources(
+    source: str,
+    api_key: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("API_KEY", raising=False)
+    if source == "environment":
+        monkeypatch.setenv("API_KEY", api_key)
+    else:
+        (tmp_path / "api_key").write_bytes(api_key.encode("utf-8"))
+
+    with pytest.raises(ValidationError, match=r"API_KEY.*staging"):
+        Settings(
+            app_env="staging",
+            service_role="api",
+            postgres_password=SecretStr("f1" * MIN_PRODUCTION_SECRET_BYTES),
+            _env_file=None,
+            _secrets_dir=tmp_path,
+        )
+
+
+@pytest.mark.parametrize("app_env", ["local", "test"])
+def test_isolated_profiles_preserve_public_demo_api_key(app_env: str) -> None:
+    api_key = "local-luna-public-demo-api-key-not-for-production"
+    settings = Settings(
+        app_env=app_env,  # type: ignore[arg-type]
+        service_role="api",
+        api_key=SecretStr(api_key),
+        _env_file=None,
+    )
+
+    assert settings.api_key.get_secret_value() == api_key
+
+
+def test_staging_api_accepts_rotated_ascii_api_key() -> None:
+    rotated = "a1" * MIN_PRODUCTION_SECRET_BYTES
+    settings = Settings(
+        app_env="staging",
+        service_role="api",
+        api_key=SecretStr(rotated),
+        _env_file=None,
+    )
+
+    assert settings.api_key.get_secret_value() == rotated
+
+
+@pytest.mark.parametrize(
+    "webhook_secret",
+    [
+        "local-luna-public-demo-webhook-signing-secret-not-for-production",
+        "local-" + "a" * MIN_PRODUCTION_SECRET_BYTES,
+        "EXAMPLE-" + "b" * MIN_PRODUCTION_SECRET_BYTES,
+        "test-" + "c" * MIN_PRODUCTION_SECRET_BYTES,
+        "rotated-change-me-" + "d" * MIN_PRODUCTION_SECRET_BYTES,
+        "e" * (MIN_PRODUCTION_SECRET_BYTES - 1),
+    ],
+)
+def test_staging_consumer_rejects_public_or_weak_webhook_secrets(
+    webhook_secret: str,
+) -> None:
+    with pytest.raises(ValidationError, match=r"webhook secret.*32 random bytes in staging"):
+        Settings(
+            app_env="staging",
+            service_role="consumer",
+            webhook_secret=SecretStr(webhook_secret),
+            postgres_password=SecretStr("f1" * MIN_PRODUCTION_SECRET_BYTES),
+            rabbitmq_password=SecretStr("f2" * MIN_PRODUCTION_SECRET_BYTES),
+            _env_file=None,
+        )
+
+
+@pytest.mark.parametrize("whitespace", [" ", "\t", "\n", "\u00a0", "\u2003"])
+@pytest.mark.parametrize("side", ["leading", "trailing"])
+def test_staging_consumer_rejects_surrounding_whitespace_in_direct_secret(
+    whitespace: str,
+    side: str,
+) -> None:
+    rotated = "f" * MIN_PRODUCTION_SECRET_BYTES
+    candidate = whitespace + rotated if side == "leading" else rotated + whitespace
+
+    with pytest.raises(ValidationError, match=r"webhook secret.*staging"):
+        Settings(
+            app_env="staging",
+            service_role="consumer",
+            webhook_secret=SecretStr(candidate),
+            postgres_password=SecretStr("f1" * MIN_PRODUCTION_SECRET_BYTES),
+            rabbitmq_password=SecretStr("f2" * MIN_PRODUCTION_SECRET_BYTES),
+            _env_file=None,
+        )
+
+
+@pytest.mark.parametrize("app_env", ["local", "test"])
+@pytest.mark.parametrize("whitespace", ["", "\t", "\u00a0"])
+def test_non_shared_profiles_preserve_the_public_demo_webhook_secret(
+    app_env: str,
+    whitespace: str,
+) -> None:
+    webhook_secret = whitespace + "local-luna-public-demo-webhook-signing-secret-not-for-production"
+    settings = Settings(
+        app_env=app_env,  # type: ignore[arg-type]
+        service_role="consumer",
+        webhook_secret=SecretStr(webhook_secret),
+        allow_insecure_webhooks=True,
+        _env_file=None,
+    )
+
+    assert settings.app_env == app_env
+    assert settings.webhook_secret.get_secret_value() == webhook_secret
+
+
+@pytest.mark.parametrize("variable", ["WEBHOOK_SIGNING_SECRET", "WEBHOOK_SECRET"])
+def test_staging_policy_covers_both_webhook_secret_aliases(
+    variable: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WEBHOOK_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
+    monkeypatch.setenv(
+        variable,
+        "local-luna-public-demo-webhook-signing-secret-not-for-production",
+    )
+
+    with pytest.raises(ValidationError, match=r"webhook secret.*staging"):
+        Settings(
+            app_env="staging",
+            service_role="consumer",
+            postgres_password=SecretStr("f1" * MIN_PRODUCTION_SECRET_BYTES),
+            rabbitmq_password=SecretStr("f2" * MIN_PRODUCTION_SECRET_BYTES),
+            _env_file=None,
+        )
+
+
+@pytest.mark.parametrize("whitespace", [" ", "\t", "\u00a0", "\u2003"])
+@pytest.mark.parametrize("side", ["leading", "trailing"])
+@pytest.mark.parametrize("variable", ["WEBHOOK_SIGNING_SECRET", "WEBHOOK_SECRET"])
+def test_staging_secret_aliases_reject_surrounding_whitespace(
+    whitespace: str,
+    side: str,
+    variable: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WEBHOOK_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
+    tracked = "local-luna-public-demo-webhook-signing-secret-not-for-production"
+    candidate = whitespace + tracked if side == "leading" else tracked + whitespace
+    monkeypatch.setenv(variable, candidate)
+
+    with pytest.raises(ValidationError, match=r"webhook secret.*staging"):
+        Settings(
+            app_env="staging",
+            service_role="consumer",
+            postgres_password=SecretStr("f1" * MIN_PRODUCTION_SECRET_BYTES),
+            rabbitmq_password=SecretStr("f2" * MIN_PRODUCTION_SECRET_BYTES),
+            _env_file=None,
+        )
+
+
+@pytest.mark.parametrize("whitespace", [" ", "\t", "\n"])
+@pytest.mark.parametrize("side", ["leading", "trailing"])
+def test_staging_consumer_rejects_tracked_file_backed_webhook_secret(
+    whitespace: str,
+    side: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WEBHOOK_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
+    tracked = "local-luna-public-demo-webhook-signing-secret-not-for-production"
+    candidate = whitespace + tracked if side == "leading" else tracked + whitespace
+    (tmp_path / "webhook_secret").write_text(candidate, encoding="utf-8")
+
+    with pytest.raises(ValidationError, match=r"webhook secret.*staging"):
+        Settings(
+            app_env="staging",
+            service_role="consumer",
+            _env_file=None,
+            _secrets_dir=tmp_path,
+        )
+
+
+@pytest.mark.parametrize("boundary", ["\u00a0", "\u2003", "\ufeff"])
+@pytest.mark.parametrize("side", ["leading", "trailing"])
+@pytest.mark.parametrize("filename", ["webhook_signing_secret", "webhook_secret"])
+def test_staging_consumer_rejects_utf8_decorated_tracked_file_secret(
+    boundary: str,
+    side: str,
+    filename: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WEBHOOK_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
+    tracked = "local-luna-public-demo-webhook-signing-secret-not-for-production"
+    candidate = boundary + tracked if side == "leading" else tracked + boundary
+    (tmp_path / filename).write_bytes(candidate.encode("utf-8"))
+
+    with pytest.raises(ValidationError, match=r"webhook secret.*staging"):
+        Settings(
+            app_env="staging",
+            service_role="consumer",
+            _env_file=None,
+            _secrets_dir=tmp_path,
+        )
+
+
+def test_secret_files_reject_invalid_utf8(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WEBHOOK_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
+    tracked = "local-luna-public-demo-webhook-signing-secret-not-for-production"
+    (tmp_path / "webhook_secret").write_bytes(b"\xff" + tracked.encode("utf-8"))
+
+    with pytest.raises(SettingsError, match=r"error getting value.*webhook_secret"):
+        Settings(
+            app_env="staging",
+            service_role="consumer",
+            _env_file=None,
+            _secrets_dir=tmp_path,
+        )
+
+
+@pytest.mark.parametrize("whitespace", [" ", "\t", "\n"])
+@pytest.mark.parametrize("side", ["leading", "trailing"])
+def test_file_backed_secret_uses_the_normalized_bytes_at_runtime(
+    whitespace: str,
+    side: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WEBHOOK_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
+    rotated = "f" * MIN_PRODUCTION_SECRET_BYTES
+    candidate = whitespace + rotated if side == "leading" else rotated + whitespace
+    (tmp_path / "webhook_secret").write_text(candidate, encoding="utf-8")
+
+    settings = Settings(
+        app_env="staging",
+        service_role="consumer",
+        _env_file=None,
+        _secrets_dir=tmp_path,
+    )
+
+    assert settings.webhook_secret.get_secret_value() == rotated
+
+
+@pytest.mark.parametrize("whitespace", ["\u00a0", "\u2003"])
+@pytest.mark.parametrize("side", ["leading", "trailing"])
+def test_utf8_file_backed_secret_uses_the_normalized_bytes_at_runtime(
+    whitespace: str,
+    side: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WEBHOOK_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
+    rotated = "f" * MIN_PRODUCTION_SECRET_BYTES
+    candidate = whitespace + rotated if side == "leading" else rotated + whitespace
+    (tmp_path / "webhook_secret").write_bytes(candidate.encode("utf-8"))
+
+    settings = Settings(
+        app_env="staging",
+        service_role="consumer",
+        _env_file=None,
+        _secrets_dir=tmp_path,
+    )
+
+    assert settings.webhook_secret.get_secret_value() == rotated
+
+
+def test_utf8_bom_is_removed_from_rotated_file_secret(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WEBHOOK_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
+    rotated = "f" * MIN_PRODUCTION_SECRET_BYTES
+    (tmp_path / "webhook_secret").write_bytes(b"\xef\xbb\xbf" + rotated.encode("utf-8") + b"\n")
+
+    settings = Settings(
+        app_env="staging",
+        service_role="consumer",
+        _env_file=None,
+        _secrets_dir=tmp_path,
+    )
+
+    assert settings.webhook_secret.get_secret_value() == rotated
+
+
+def test_trailing_utf8_bom_is_rejected_from_rotated_file_secret(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WEBHOOK_SIGNING_SECRET", raising=False)
+    monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
+    rotated = "f" * MIN_PRODUCTION_SECRET_BYTES
+    (tmp_path / "webhook_secret").write_bytes(rotated.encode("utf-8") + b"\xef\xbb\xbf")
+
+    with pytest.raises(ValidationError, match=r"webhook secret.*staging"):
+        Settings(
+            app_env="staging",
+            service_role="consumer",
+            _env_file=None,
+            _secrets_dir=tmp_path,
+        )
+
+
+def test_staging_accepts_rotated_consumer_secret_without_constraining_other_roles() -> None:
+    rotated = SecretStr("f" * MIN_PRODUCTION_SECRET_BYTES)
+
+    consumer = Settings(
+        app_env="staging",
+        service_role="consumer",
+        webhook_secret=rotated,
+        _env_file=None,
+    )
+    api = Settings(
+        app_env="staging",
+        service_role="api",
+        api_key=SecretStr("a1" * MIN_PRODUCTION_SECRET_BYTES),
+        _env_file=None,
+    )
+    migration = Settings(
+        app_env="staging",
+        service_role="migration",
+        _env_file=None,
+    )
+
+    assert consumer.webhook_secret.get_secret_value() == rotated.get_secret_value()
+    assert api.service_role == "api"
+    assert migration.service_role == "migration"
+
+
 def test_production_settings_require_explicit_safe_secrets() -> None:
     strong_api_key = "a1" * MIN_PRODUCTION_SECRET_BYTES
     strong_webhook_secret = "b2" * MIN_PRODUCTION_SECRET_BYTES
@@ -436,6 +814,25 @@ class StubReadySession:
             raise self.error
 
 
+class RollbackTrackingSession:
+    def __init__(self) -> None:
+        self.rolled_back = False
+
+    async def rollback(self) -> None:
+        self.rolled_back = True
+
+
+class SessionContext:
+    def __init__(self, session: RollbackTrackingSession) -> None:
+        self.session = session
+
+    async def __aenter__(self) -> RollbackTrackingSession:
+        return self.session
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+
 def api_app(
     service: StubPaymentService,
     ready_session: StubReadySession | None = None,
@@ -577,6 +974,36 @@ async def test_validation_not_found_and_database_errors_use_one_envelope() -> No
 
 
 @pytest.mark.asyncio
+async def test_outbox_capacity_rejection_is_retryable_and_exposes_remaining_budget() -> None:
+    service = StubPaymentService(sample_payment())
+    service.create_error = OutboxCapacityExceededError(
+        retry_after_seconds=9,
+        remaining_rows=0,
+        remaining_bytes=321,
+    )
+    app = api_app(service)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        response = await client.post(
+            "/api/v1/payments",
+            headers={"X-API-Key": "unit-api-key", "Idempotency-Key": "capacity-full"},
+            json={
+                "amount": "12.30",
+                "currency": "RUB",
+                "webhook_url": "https://client.example/hook",
+            },
+        )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "outbox_capacity_exhausted"
+    assert response.headers["retry-after"] == "9"
+    assert response.headers["x-outbox-remaining-rows"] == "0"
+    assert response.headers["x-outbox-remaining-bytes"] == "321"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "invalid_fragment",
     [
@@ -670,3 +1097,17 @@ async def test_health_ready_checks_database_only() -> None:
     assert ready.status_code == 200
     assert unavailable.status_code == 503
     assert unavailable.json()["error"]["code"] == "service_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_session_dependency_translates_driver_dns_failure_to_service_unavailable() -> None:
+    session = RollbackTrackingSession()
+    container = SimpleNamespace(session_factory=lambda: SessionContext(session))
+    dependency = get_session(container)  # type: ignore[arg-type]
+
+    assert await anext(dependency) is session
+    with pytest.raises(ServiceUnavailableError) as caught:
+        await dependency.athrow(socket.gaierror(-5, "database hostname unavailable"))
+
+    assert caught.value.code == "service_unavailable"
+    assert session.rolled_back is True

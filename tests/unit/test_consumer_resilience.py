@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -10,7 +11,11 @@ from uuid import UUID
 import pytest
 
 from payment_service.domain.enums import Currency, PaymentStatus, WebhookStatus
-from payment_service.messaging.consumer import PaymentConsumer
+from payment_service.messaging.consumer import (
+    PaymentConsumer,
+    PaymentCreatedEvent,
+    RetryLineageError,
+)
 from payment_service.services.fake_gateway import GatewayResult
 from payment_service.services.webhook_sender import WebhookDeliveryResult
 
@@ -55,11 +60,16 @@ class RecordingMessage:
             "x-original-event-id": str(EVENT_ID),
         }
         self.message_id = str(EVENT_ID)
+        self.correlation_id = str(PAYMENT_ID)
         self.ack_count = 0
+        self.nack_count = 0
         self.reject_calls: list[bool] = []
 
     async def ack(self, multiple: bool = False) -> None:
         self.ack_count += 1
+
+    async def nack(self, multiple: bool = False, requeue: bool = True) -> None:
+        self.nack_count += 1
 
     async def reject(self, requeue: bool = False) -> None:
         self.reject_calls.append(requeue)
@@ -126,10 +136,34 @@ class StatefulConsumer(PaymentConsumer):
         self.payment = payment
         self.checkpoints: list[GatewayResult] = []
         self.webhook_updates: list[tuple[WebhookDeliveryResult, bool]] = []
+        self.authoritative_attempt = 1
+
+    @asynccontextmanager
+    async def _serialize_event(
+        self,
+        event: PaymentCreatedEvent,
+    ) -> AsyncIterator[None]:
+        yield
+
+    async def _load_authoritative_payment(self, event: Any) -> SimpleNamespace:  # type: ignore[override]
+        assert event.payment_id == self.payment.id
+        return self.payment
 
     async def _load_payment(self, payment_id: UUID) -> SimpleNamespace:  # type: ignore[override]
         assert payment_id == self.payment.id
         return self.payment
+
+    async def _authoritative_attempt(self, event: PaymentCreatedEvent) -> int:
+        return self.authoritative_attempt
+
+    async def _advance_retry_generation(
+        self,
+        event: PaymentCreatedEvent,
+        attempt: int,
+    ) -> None:
+        if attempt != self.authoritative_attempt:
+            raise RetryLineageError
+        self.authoritative_attempt += 1
 
     async def _persist_terminal_checkpoint(
         self,
@@ -144,18 +178,23 @@ class StatefulConsumer(PaymentConsumer):
 
     async def _persist_webhook_result(
         self,
-        payment_id: UUID,
+        event: PaymentCreatedEvent,
+        attempt: int,
         delivery: WebhookDeliveryResult,
         *,
         exhausted: bool,
+        advance_retry: bool,
     ) -> None:
-        assert payment_id == self.payment.id
+        if attempt != self.authoritative_attempt:
+            raise RetryLineageError
         self.webhook_updates.append((delivery, exhausted))
         self.payment.webhook_attempts += 1
         if delivery.delivered:
             self.payment.webhook_status = WebhookStatus.DELIVERED
         elif exhausted:
             self.payment.webhook_status = WebhookStatus.EXHAUSTED
+        if advance_retry:
+            self.authoritative_attempt += 1
 
 
 @pytest.mark.asyncio
